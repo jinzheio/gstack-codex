@@ -4,9 +4,9 @@ Thanks for wanting to make gstack better. Whether you're fixing a typo in a skil
 
 ## Quick start
 
-gstack skills are Markdown files that Claude Code discovers from a `skills/` directory. Normally they live at `~/.claude/skills/gstack/` (your global install). But when you're developing gstack itself, you want Claude Code to use the skills *in your working tree* — so edits take effect instantly without copying or deploying anything.
+gstack skills are Markdown files that Codex or Claude Code discover from a `skills/` directory. Normally they live at `~/.codex/skills/gstack/` or `~/.claude/skills/gstack/` depending on the host. But when you're developing gstack itself, you want the agent to use the skills *in your working tree* — so edits take effect instantly without copying or deploying anything.
 
-That's what dev mode does. It symlinks your repo into the local `.claude/skills/` directory so Claude Code reads skills straight from your checkout.
+That's what dev mode does. It symlinks your repo into the local `.codex/skills/` directory, and `./setup` mirrors compatible `.claude/` links automatically so Codex and Claude Code both read skills straight from your checkout.
 
 ```bash
 git clone <repo> && cd gstack
@@ -14,7 +14,7 @@ bun install                    # install dependencies
 bin/dev-setup                  # activate dev mode
 ```
 
-Now edit any `SKILL.md`, invoke it in Claude Code (e.g. `/review`), and see your changes live. When you're done developing:
+Now edit any `SKILL.md`, invoke it in Codex or Claude Code (e.g. `/review`), and see your changes live. When you're done developing:
 
 ```bash
 bin/dev-teardown               # deactivate — back to your global install
@@ -29,7 +29,7 @@ a report to `~/.gstack/contributor-logs/` with what happened, repro steps, and w
 would make it better.
 
 ```bash
-~/.claude/skills/gstack/bin/gstack-config set gstack_contributor true
+~/.codex/skills/gstack/bin/gstack-config set gstack_contributor true
 ```
 
 The logs are for **you**. When something bugs you enough to fix, the report is
@@ -44,8 +44,8 @@ the issue, fix it, and open a PR.
 4. **Symlink your fork into the project where you hit the bug:**
    ```bash
    # In your core project (the one where gstack annoyed you)
-   ln -sfn /path/to/your/gstack-fork .claude/skills/gstack
-   cd .claude/skills/gstack && bun install && bun run build
+   ln -sfn /path/to/your/gstack-fork .codex/skills/gstack
+   cd .codex/skills/gstack && bun install && bun run build
    ```
 5. **Fix the issue** — your changes are live immediately in this project
 6. **Test by actually using gstack** — do the thing that annoyed you, verify it's fixed
@@ -61,13 +61,14 @@ When you have 3+ gstack sessions open simultaneously, every question tells you w
 ## Working on gstack inside the gstack repo
 
 When you're editing gstack skills and want to test them by actually using gstack
-in the same repo, `bin/dev-setup` wires this up. It creates `.claude/skills/`
-symlinks (gitignored) pointing back to your working tree, so Claude Code uses
+in the same repo, `bin/dev-setup` wires this up. It creates `.codex/skills/`
+symlinks (gitignored) pointing back to your working tree, and `./setup` mirrors
+compatible `.codex/skills/` and `.claude/skills/` symlinks, so Codex and Claude Code use
 your local edits instead of the global install.
 
 ```
 gstack/                          <- your working tree
-├── .claude/skills/              <- created by dev-setup (gitignored)
+├── .codex/skills/               <- created by dev-setup (gitignored)
 │   ├── gstack -> ../../         <- symlink back to repo root
 │   ├── review -> gstack/review
 │   ├── ship -> gstack/ship
@@ -91,7 +92,7 @@ bin/dev-setup
 # 2. Edit a skill
 vim review/SKILL.md
 
-# 3. Test it in Claude Code — changes are live
+# 3. Test it in Codex or Claude Code — changes are live
 #    > /review
 
 # 4. Editing browse source? Rebuild the binary
@@ -100,6 +101,32 @@ bun run build
 # 5. Done for the day? Tear down
 bin/dev-teardown
 ```
+
+## Syncing your Codex fork with upstream gstack
+
+If you're maintaining a Codex-adapted fork, keep two remotes:
+
+- `origin` → your writable fork
+- `upstream` → `https://github.com/garrytan/gstack.git`
+
+Configure `upstream` once per clone:
+
+```bash
+git remote add upstream https://github.com/garrytan/gstack.git
+git remote set-url --push upstream DISABLED
+git config remote.pushDefault origin
+```
+
+Then pull upstream changes into a review branch instead of merging directly into `main`:
+
+```bash
+bun run sync:upstream
+```
+
+That script fetches both remotes, creates `sync/upstream-<timestamp>` from `origin/main`,
+and merges `upstream/main` into it. Resolve conflicts there, run tests, then open a PR
+back into `main`. This keeps the Codex adaptation layer reviewable and avoids accidental
+pushes to the upstream repo.
 
 ## Testing & evals
 
@@ -121,13 +148,13 @@ Bun auto-loads `.env` — no extra config. Conductor workspaces inherit `.env` f
 | Tier | Command | Cost | What it tests |
 |------|---------|------|---------------|
 | 1 — Static | `bun test` | Free | Command validation, snapshot flags, SKILL.md correctness, TODOS-format.md refs, observability unit tests |
-| 2 — E2E | `bun run test:e2e` | ~$3.85 | Full skill execution via `claude -p` subprocess |
+| 2 — E2E | `bun run test:e2e` | ~$3.85 | Full skill execution via the selected CLI runner (`codex exec --json` or `claude -p`) |
 | 3 — LLM eval | `bun run test:evals` | ~$0.15 standalone | LLM-as-judge scoring of generated SKILL.md docs |
 | 2+3 | `bun run test:evals` | ~$4 combined | E2E + LLM-as-judge (runs both) |
 
 ```bash
 bun test                     # Tier 1 only (runs on every commit, <5s)
-bun run test:e2e             # Tier 2: E2E only (needs EVALS=1, can't run inside Claude Code)
+bun run test:e2e             # Tier 2: E2E only (needs EVALS=1; defaults to Codex when installed)
 bun run test:evals           # Tier 2 + 3 combined (~$4/run)
 ```
 
@@ -139,18 +166,19 @@ Runs automatically with `bun test`. No API keys needed.
 - **Skill validation tests** (`test/skill-validation.test.ts`) — Validates that SKILL.md files reference only real commands and flags, and that command descriptions meet quality thresholds.
 - **Generator tests** (`test/gen-skill-docs.test.ts`) — Tests the template system: verifies placeholders resolve correctly, output includes value hints for flags (e.g. `-d <N>` not just `-d`), enriched descriptions for key commands (e.g. `is` lists valid states, `press` lists key examples).
 
-### Tier 2: E2E via `claude -p` (~$3.85/run)
+### Tier 2: E2E via Codex or Claude CLI (~$3.85/run)
 
-Spawns `claude -p` as a subprocess with `--output-format stream-json --verbose`, streams NDJSON for real-time progress, and scans for browse errors. This is the closest thing to "does this skill actually work end-to-end?"
+Spawns either Codex (`codex exec --json`) or Claude (`claude -p --output-format stream-json --verbose`) as a subprocess, streams JSONL for real-time progress, and scans for browse errors. This is the closest thing to "does this skill actually work end-to-end?"
 
 ```bash
-# Must run from a plain terminal — can't nest inside Claude Code or Conductor
+# Defaults to Codex when installed; falls back to Claude if Codex is unavailable.
+# Override with GSTACK_E2E_CLI=codex or GSTACK_E2E_CLI=claude.
 EVALS=1 bun test test/skill-e2e.test.ts
 ```
 
 - Gated by `EVALS=1` env var (prevents accidental expensive runs)
-- Auto-skips if running inside Claude Code (`claude -p` can't nest)
-- API connectivity pre-check — fails fast on ConnectionRefused before burning budget
+- Runner selection via `GSTACK_E2E_CLI=auto|codex|claude` (`auto` is Codex-first)
+- Runner smoke check before the suite starts (Claude mode also fails fast on Anthropic connectivity issues)
 - Real-time progress to stderr: `[Ns] turn T tool #C: Name(...)`
 - Saves full NDJSON transcripts and failure JSON for debugging
 - Tests live in `test/skill-e2e.test.ts`, runner logic in `test/helpers/session-runner.ts`
@@ -164,7 +192,7 @@ When E2E tests run, they produce machine-readable artifacts in `~/.gstack-dev/`:
 | Heartbeat | `e2e-live.json` | Current test status (updated per tool call) |
 | Partial results | `evals/_partial-e2e.json` | Completed tests (survives kills) |
 | Progress log | `e2e-runs/{runId}/progress.log` | Append-only text log |
-| NDJSON transcripts | `e2e-runs/{runId}/{test}.ndjson` | Raw `claude -p` output per test |
+| NDJSON transcripts | `e2e-runs/{runId}/{test}.ndjson` | Raw CLI JSON output per test |
 | Failure JSON | `e2e-runs/{runId}/{test}-failure.json` | Diagnostic data on failure |
 
 **Live dashboard:** Run `bun run eval:watch` in a second terminal to see a live dashboard showing completed tests, the currently running test, and cost. Use `--tail` to also show the last 10 lines of progress.log.
@@ -245,10 +273,10 @@ When Conductor creates a new workspace, `bin/dev-setup` runs automatically. It d
 - **SKILL.md files are generated.** Edit the `.tmpl` template, not the `.md`. Run `bun run gen:skill-docs` to regenerate.
 - **TODOS.md is the unified backlog.** Organized by skill/component with P0-P4 priorities. `/ship` auto-detects completed items. All planning/review/retro skills read it for context.
 - **Browse source changes need a rebuild.** If you touch `browse/src/*.ts`, run `bun run build`.
-- **Dev mode shadows your global install.** Project-local skills take priority over `~/.claude/skills/gstack`. `bin/dev-teardown` restores the global one.
+- **Dev mode shadows your global install.** Project-local skills take priority over `~/.codex/skills/gstack` and `~/.claude/skills/gstack`. `bin/dev-teardown` restores the global one.
 - **Conductor workspaces are independent.** Each workspace is its own git worktree. `bin/dev-setup` runs automatically via `conductor.json`.
 - **`.env` propagates across worktrees.** Set it once in the main repo, all Conductor workspaces get it.
-- **`.claude/skills/` is gitignored.** The symlinks never get committed.
+- **`.codex/skills/` and `.claude/skills/` are gitignored.** The symlinks never get committed.
 
 ## Testing your changes in a real project
 

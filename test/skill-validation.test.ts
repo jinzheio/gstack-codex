@@ -768,7 +768,8 @@ describe('Completeness Principle in generated SKILL.md files', () => {
 
   test('Completeness Principle includes compression table', () => {
     const content = fs.readFileSync(path.join(ROOT, 'SKILL.md'), 'utf-8');
-    expect(content).toContain('CC+gstack');
+    expect(content).toContain('RUNTIME_LABEL:');
+    expect(content).toContain('<RUNTIME_LABEL>+gstack');
     expect(content).toContain('Compression');
   });
 

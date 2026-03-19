@@ -3,6 +3,7 @@ node_modules/
 browse/dist/
 .gstack/
 .claude/skills/
+.codex/skills/
 .context/
 /tmp/
 *.log

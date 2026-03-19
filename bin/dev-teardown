@@ -3,37 +3,43 @@
 set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SKILLS_DIR="$REPO_ROOT/.claude/skills"
-
-if [ ! -d "$SKILLS_DIR" ]; then
-  echo "Nothing to tear down — .claude/skills/ doesn't exist."
-  exit 0
-fi
-
-# Remove individual skill symlinks
+SKILLS_DIRS=(
+  "$REPO_ROOT/.codex/skills"
+  "$REPO_ROOT/.claude/skills"
+)
+ROOT_DIRS=(
+  "$REPO_ROOT/.codex"
+  "$REPO_ROOT/.claude"
+)
 removed=()
-for link in "$SKILLS_DIR"/*/; do
-  name="$(basename "$link")"
-  [ "$name" = "gstack" ] && continue
-  if [ -L "${link%/}" ]; then
-    rm "${link%/}"
-    removed+=("$name")
+
+for SKILLS_DIR in "${SKILLS_DIRS[@]}"; do
+  [ -d "$SKILLS_DIR" ] || continue
+
+  for link in "$SKILLS_DIR"/*/; do
+    name="$(basename "$link")"
+    [ "$name" = "gstack" ] && continue
+    if [ -L "${link%/}" ]; then
+      rm "${link%/}"
+      removed+=("$SKILLS_DIR/$name")
+    fi
+  done
+
+  if [ -L "$SKILLS_DIR/gstack" ]; then
+    rm "$SKILLS_DIR/gstack"
+    removed+=("$SKILLS_DIR/gstack")
   fi
+
+  rmdir "$SKILLS_DIR" 2>/dev/null || true
 done
 
-# Remove the gstack symlink
-if [ -L "$SKILLS_DIR/gstack" ]; then
-  rm "$SKILLS_DIR/gstack"
-  removed+=("gstack")
-fi
-
-# Clean up empty dirs
-rmdir "$SKILLS_DIR" 2>/dev/null || true
-rmdir "$REPO_ROOT/.claude" 2>/dev/null || true
+for ROOT_DIR in "${ROOT_DIRS[@]}"; do
+  rmdir "$ROOT_DIR" 2>/dev/null || true
+done
 
 if [ ${#removed[@]} -gt 0 ]; then
   echo "Removed: ${removed[*]}"
 else
-  echo "No symlinks found."
+  echo "Nothing to tear down — no local skills mirrors found."
 fi
-echo "Dev mode deactivated. Global gstack (~/.claude/skills/gstack) is now active."
+echo "Dev mode deactivated. Global gstack (~/.codex/skills/gstack or ~/.claude/skills/gstack) is now active."

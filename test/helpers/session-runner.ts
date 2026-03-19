@@ -1,17 +1,20 @@
 /**
- * Claude CLI subprocess runner for skill E2E testing.
+ * Session-runner subprocess wrapper for skill E2E testing.
  *
- * Spawns `claude -p` as a completely independent process (not via Agent SDK),
- * so it works inside Claude Code sessions. Pipes prompt via stdin, streams
- * NDJSON output for real-time progress, scans for browse errors.
+ * Spawns either `claude -p` or `codex exec --json` as a completely independent
+ * process, pipes the prompt via stdin, streams JSONL for real-time progress,
+ * and scans the transcript for browse errors.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { spawnSync } from 'child_process';
 
 const GSTACK_DEV_DIR = path.join(os.homedir(), '.gstack-dev');
 const HEARTBEAT_PATH = path.join(GSTACK_DEV_DIR, 'e2e-live.json');
+export const SESSION_RUNNER_ENV = 'GSTACK_E2E_CLI';
+export type SessionRunnerCli = 'claude' | 'codex';
 
 /** Sanitize test name for use as filename: strip leading slashes, replace / with - */
 export function sanitizeTestName(name: string): string {
@@ -61,6 +64,189 @@ export interface ParsedNDJSON {
   toolCalls: Array<{ tool: string; input: any; output: string }>;
 }
 
+function commandExists(command: string): boolean {
+  const check = spawnSync('sh', ['-lc', `command -v ${command} >/dev/null 2>&1`], {
+    stdio: 'ignore',
+  });
+  return check.status === 0;
+}
+
+export function resolveSessionRunnerKind(
+  env: Record<string, string | undefined> = process.env,
+  availability: Partial<Record<SessionRunnerCli, boolean>> = {},
+): SessionRunnerCli {
+  const requested = (env[SESSION_RUNNER_ENV] || 'auto').toLowerCase();
+  const available = {
+    claude: availability.claude ?? commandExists('claude'),
+    codex: availability.codex ?? commandExists('codex'),
+  };
+
+  if (requested === 'claude' || requested === 'codex') {
+    if (!available[requested]) {
+      throw new Error(`\`${requested}\` is not installed but ${SESSION_RUNNER_ENV}=${requested} was requested.`);
+    }
+    return requested;
+  }
+
+  if (requested !== 'auto') {
+    throw new Error(`Unsupported ${SESSION_RUNNER_ENV} value: ${requested}. Expected auto, claude, or codex.`);
+  }
+
+  if (available.codex) return 'codex';
+  if (available.claude) return 'claude';
+
+  throw new Error(`Neither \`claude\` nor \`codex\` is installed. Set ${SESSION_RUNNER_ENV}=claude|codex after installing one.`);
+}
+
+function normalizeClaudeToolInput(name: string, input: any): any {
+  if (name === 'Bash' && typeof input?.command === 'string') {
+    return input.command;
+  }
+  return input || {};
+}
+
+function flattenToolResult(result: any): string {
+  const chunks: string[] = [];
+
+  if (typeof result?.stdout === 'string' && result.stdout) chunks.push(result.stdout);
+  if (typeof result?.stderr === 'string' && result.stderr) chunks.push(result.stderr);
+
+  if (Array.isArray(result?.content)) {
+    for (const item of result.content) {
+      if (typeof item?.text === 'string' && item.text) {
+        chunks.push(item.text);
+      }
+    }
+  }
+
+  return chunks.join('\n').trim();
+}
+
+function unwrapShellCommand(command: string): string {
+  let normalized = command.trim();
+  const shellMatch = normalized.match(/^(?:\/bin\/(?:zsh|bash)|sh)\s+-lc?\s+([\s\S]+)$/);
+  if (shellMatch?.[1]) normalized = shellMatch[1].trim();
+
+  if (
+    (normalized.startsWith('"') && normalized.endsWith('"'))
+    || (normalized.startsWith('\'') && normalized.endsWith('\''))
+  ) {
+    normalized = normalized.slice(1, -1);
+  }
+
+  return normalized
+    .replace(/\\"/g, '"')
+    .replace(/\\'/g, '\'');
+}
+
+function extractWriteTarget(command: string): string | null {
+  const patterns = [
+    /(?:^|[^0-9])(?:>>|>)\s*["']?([^"'`\s|;]+)["']?/,
+    /\btee\s+["']?([^"'`\s|;]+)["']?/,
+    /\btouch\s+["']?([^"'`\s|;]+)["']?/,
+    /\bwriteFileSync\((['"])([^'"]+)\1/,
+    /\bopen\((['"])([^'"]+)\1,\s*['"][wa]/,
+    /\bsed\s+-i(?:\s+["'][^"']*["'])?\s+["']?([^"'`\s|;]+)["']?/,
+    /\bperl\s+-i\S*\s+["']?([^"'`\s|;]+)["']?/,
+  ];
+
+  for (const pattern of patterns) {
+    const match = command.match(pattern);
+    if (match?.[2]) return match[2];
+    if (match?.[1]) return match[1];
+  }
+
+  return null;
+}
+
+function classifyWriteTarget(target: string | null): 'Edit' | 'Write' {
+  if (!target) return 'Edit';
+  if (
+    /(^|\/)(qa-reports|\.gstack)(\/|$)/i.test(target)
+    || /\.(md|txt|json)$/i.test(target)
+    || /(?:DESIGN|CHANGELOG|README|CONTRIBUTING|ARCHITECTURE|AGENTS|CLAUDE)\.md$/i.test(target)
+  ) {
+    return 'Write';
+  }
+  return 'Edit';
+}
+
+function looksLikeWriteCommand(command: string): boolean {
+  return (
+    /\bapply_patch\b/i.test(command)
+    || /\bsed\s+-i\b/i.test(command)
+    || /\bperl\s+-i\b/i.test(command)
+    || /\bwriteFileSync\b/.test(command)
+    || /\bopen\([^)]*,\s*['"][wa]/.test(command)
+    || /\btee\b/.test(command)
+    || /\btouch\b/.test(command)
+    || /(?:^|[^0-9])(?:>>|>)\s*["']?[^"'`\s|;]+/.test(command)
+  );
+}
+
+function looksLikeReadCommand(command: string): boolean {
+  return (
+    /\bcat\b/.test(command)
+    || /\bsed\s+-n\b/.test(command)
+    || /\bhead\b/.test(command)
+    || /\btail\b/.test(command)
+    || /\bawk\b/.test(command)
+    || /\bnode\s+-p\b/.test(command)
+    || /\breadFileSync\b/.test(command)
+    || /\bopen\([^)]*,\s*['"]r/.test(command)
+  );
+}
+
+function classifyCommandExecution(command: string): { tool: string; input: any } {
+  const normalized = unwrapShellCommand(command);
+  const lower = normalized.toLowerCase();
+
+  if (/\bapply_patch\b/.test(lower)) {
+    return { tool: 'Edit', input: normalized };
+  }
+
+  if ((/\bcurl\b|\bwget\b/.test(lower)) && /https?:\/\//.test(normalized)) {
+    return { tool: 'WebSearch', input: normalized };
+  }
+
+  if (/\brg --files\b|\bfind\b|\bls\b|\btree\b/.test(lower)) {
+    return { tool: 'Glob', input: normalized };
+  }
+
+  if (/\bgit grep\b|\brg\b|\bgrep\b/.test(lower)) {
+    return { tool: 'Grep', input: normalized };
+  }
+
+  if (looksLikeWriteCommand(normalized)) {
+    const target = extractWriteTarget(normalized);
+    return {
+      tool: classifyWriteTarget(target),
+      input: target || normalized,
+    };
+  }
+
+  if (looksLikeReadCommand(normalized)) {
+    return { tool: 'Read', input: normalized };
+  }
+
+  return { tool: 'Bash', input: normalized };
+}
+
+function wrapPromptForRunner(kind: SessionRunnerCli, prompt: string, allowedTools: string[]): string {
+  if (kind !== 'codex' || allowedTools.length === 0) return prompt;
+
+  return [
+    `Harness policy: treat these Claude-style tool categories as the only allowed actions for this run: ${allowedTools.join(', ')}.`,
+    'If the task would require a category outside this list, say so and stop instead of working around the restriction.',
+    'Keep commands non-interactive. Never launch shells or REPLs such as `bash`, `zsh`, `sh`, `python`, `node`, `tmux`, `screen`, or editors that wait for further input.',
+    'Each shell command must be self-contained. If you need a variable like `B`, define and use it in the same command, or repeat the full path directly.',
+    'Unless the prompt explicitly tells you to inspect a skill file or other docs, do not read extra skill documentation first. The prompt already contains the instructions you need.',
+    'Execute only the commands explicitly required by the prompt. Do not add verification commands like extra `text`, `snapshot`, `curl`, `ls`, or similar checks unless a requested command fails.',
+    'Minimize narration and execute the requested steps directly.',
+    prompt,
+  ].join('\n\n');
+}
+
 /**
  * Parse an array of NDJSON lines into structured transcript data.
  * Pure function — no I/O, no side effects. Used by both the streaming
@@ -70,8 +256,13 @@ export function parseNDJSON(lines: string[]): ParsedNDJSON {
   const transcript: any[] = [];
   let resultLine: any = null;
   let turnCount = 0;
-  let toolCallCount = 0;
   const toolCalls: ParsedNDJSON['toolCalls'] = [];
+  const toolCallsById = new Map<string, ParsedNDJSON['toolCalls'][number]>();
+  let codexTurnStarts = 0;
+  let codexTurnCompletions = 0;
+  let codexUsage: any = null;
+  let codexLastMessage = '';
+  let sawCodexEvents = false;
 
   for (const line of lines) {
     if (!line.trim()) continue;
@@ -85,21 +276,81 @@ export function parseNDJSON(lines: string[]): ParsedNDJSON {
         const content = event.message?.content || [];
         for (const item of content) {
           if (item.type === 'tool_use') {
-            toolCallCount++;
-            toolCalls.push({
+            const toolCall = {
               tool: item.name || 'unknown',
-              input: item.input || {},
+              input: normalizeClaudeToolInput(item.name || 'unknown', item.input),
               output: '',
-            });
+            };
+            toolCalls.push(toolCall);
+            if (item.id) toolCallsById.set(item.id, toolCall);
           }
         }
       }
 
+      if (event.type === 'user' && event.tool_use_result?.tool_use_id) {
+        const toolCall = toolCallsById.get(event.tool_use_result.tool_use_id);
+        if (toolCall) {
+          toolCall.output = flattenToolResult(event.tool_use_result);
+        }
+      }
+
       if (event.type === 'result') resultLine = event;
+
+      if (
+        event.type === 'thread.started'
+        || event.type === 'turn.started'
+        || event.type === 'turn.completed'
+        || event.type === 'item.started'
+        || event.type === 'item.completed'
+      ) {
+        sawCodexEvents = true;
+      }
+
+      if (event.type === 'turn.started') {
+        codexTurnStarts++;
+      }
+
+      if (event.type === 'turn.completed') {
+        codexTurnCompletions++;
+        codexUsage = event.usage || codexUsage;
+      }
+
+      if (event.type === 'item.completed') {
+        const item = event.item;
+        if (item?.type === 'agent_message' && typeof item.text === 'string') {
+          codexLastMessage = item.text;
+        }
+        if (item?.type === 'command_execution') {
+          const classified = classifyCommandExecution(item.command || '');
+          toolCalls.push({
+            tool: classified.tool,
+            input: classified.input,
+            output: item.aggregated_output || '',
+          });
+        }
+      }
     } catch { /* skip malformed lines */ }
   }
 
-  return { transcript, resultLine, turnCount, toolCallCount, toolCalls };
+  if (sawCodexEvents && resultLine === null) {
+    turnCount = codexTurnCompletions || codexTurnStarts || turnCount;
+    resultLine = {
+      type: 'result',
+      subtype: 'success',
+      total_cost_usd: 0,
+      num_turns: turnCount,
+      usage: codexUsage
+        ? {
+            input_tokens: codexUsage.input_tokens || 0,
+            output_tokens: codexUsage.output_tokens || 0,
+            cache_read_input_tokens: codexUsage.cached_input_tokens || 0,
+          }
+        : undefined,
+      result: codexLastMessage,
+    };
+  }
+
+  return { transcript, resultLine, turnCount, toolCallCount: toolCalls.length, toolCalls };
 }
 
 function truncate(s: string, max: number): string {
@@ -127,6 +378,7 @@ export async function runSkillTest(options: {
     runId,
   } = options;
 
+  const runnerKind = resolveSessionRunnerKind();
   const startTime = Date.now();
   const startedAt = new Date().toISOString();
 
@@ -140,9 +392,13 @@ export async function runSkillTest(options: {
     } catch { /* non-fatal */ }
   }
 
-  // Spawn claude -p with streaming NDJSON output. Prompt piped via stdin to
-  // avoid shell escaping issues. --verbose is required for stream-json mode.
-  const args = [
+  const effectivePrompt = wrapPromptForRunner(runnerKind, prompt, allowedTools);
+
+  // Write prompt to a temp file and pipe it via shell to avoid stdin buffering issues
+  const promptFile = path.join(workingDirectory, '.prompt-tmp');
+  fs.writeFileSync(promptFile, effectivePrompt);
+
+  const claudeArgs = [
     '-p',
     '--output-format', 'stream-json',
     '--verbose',
@@ -151,11 +407,11 @@ export async function runSkillTest(options: {
     '--allowed-tools', ...allowedTools,
   ];
 
-  // Write prompt to a temp file and pipe it via shell to avoid stdin buffering issues
-  const promptFile = path.join(workingDirectory, '.prompt-tmp');
-  fs.writeFileSync(promptFile, prompt);
+  const shellCommand = runnerKind === 'claude'
+    ? `cat "${promptFile}" | claude ${claudeArgs.map(a => `"${a}"`).join(' ')}`
+    : `codex exec --json -C "${workingDirectory}" --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox - < "${promptFile}"`;
 
-  const proc = Bun.spawn(['sh', '-c', `cat "${promptFile}" | claude ${args.map(a => `"${a}"`).join(' ')}`], {
+  const proc = Bun.spawn(['sh', '-c', shellCommand], {
     cwd: workingDirectory,
     stdout: 'pipe',
     stderr: 'pipe',
@@ -175,6 +431,7 @@ export async function runSkillTest(options: {
   const collectedLines: string[] = [];
   let liveTurnCount = 0;
   let liveToolCount = 0;
+  const liveCommandIds = new Set<string>();
   const stderrPromise = new Response(proc.stderr).text();
 
   const reader = proc.stdout.getReader();
@@ -231,6 +488,44 @@ export async function runSkillTest(options: {
               }
             }
           }
+
+          if (event.type === 'turn.started') {
+            liveTurnCount++;
+          }
+
+          if (event.type === 'item.started' && event.item?.type === 'command_execution' && !liveCommandIds.has(event.item.id)) {
+            liveCommandIds.add(event.item.id);
+            liveToolCount++;
+            const classified = classifyCommandExecution(event.item.command || '');
+            const elapsed = Math.round((Date.now() - startTime) / 1000);
+            const input = typeof classified.input === 'string'
+              ? classified.input
+              : JSON.stringify(classified.input || {});
+            const progressLine = `  [${elapsed}s] turn ${Math.max(liveTurnCount, 1)} tool #${liveToolCount}: ${classified.tool}(${truncate(input, 80)})\n`;
+            process.stderr.write(progressLine);
+
+            if (runDir) {
+              try { fs.appendFileSync(path.join(runDir, 'progress.log'), progressLine); } catch { /* non-fatal */ }
+            }
+
+            if (runId && testName) {
+              try {
+                const toolDesc = `${classified.tool}(${truncate(input, 60)})`;
+                atomicWriteSync(HEARTBEAT_PATH, JSON.stringify({
+                  runId,
+                  pid: proc.pid,
+                  startedAt,
+                  currentTest: testName,
+                  status: 'running',
+                  turn: Math.max(liveTurnCount, 1),
+                  toolCount: liveToolCount,
+                  lastTool: toolDesc,
+                  lastToolAt: new Date().toISOString(),
+                  elapsedSec: elapsed,
+                }, null, 2) + '\n');
+              } catch { /* non-fatal */ }
+            }
+          }
         } catch { /* skip — parseNDJSON will handle it later */ }
 
         // Append raw NDJSON line to per-test transcript file
@@ -283,7 +578,7 @@ export async function runSkillTest(options: {
       exitReason = 'error_api';
     } else if (resultLine.subtype === 'success') {
       exitReason = 'success';
-    } else if (resultLine.subtype) {
+    } else if (exitReason === 'success' && resultLine.subtype) {
       exitReason = resultLine.subtype;
     }
   }
@@ -301,6 +596,7 @@ export async function runSkillTest(options: {
         JSON.stringify({
           prompt: prompt.slice(0, 500),
           testName: testName || 'unknown',
+          runner: runnerKind,
           exitReason,
           browseErrors,
           duration,
@@ -320,7 +616,8 @@ export async function runSkillTest(options: {
   const outputChars = (resultLine?.result || '').length;
   const estimatedTokens = (resultLine?.usage?.input_tokens || 0)
     + (resultLine?.usage?.output_tokens || 0)
-    + (resultLine?.usage?.cache_read_input_tokens || 0);
+    + (resultLine?.usage?.cache_read_input_tokens || 0)
+    + (resultLine?.usage?.cached_input_tokens || 0);
 
   const costEstimate: CostEstimate = {
     inputChars,

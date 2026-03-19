@@ -9,6 +9,8 @@ import { existsSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
 
+const SKILL_HOMES = ['.codex', '.claude'] as const;
+
 // ─── Binary Discovery ───────────────────────────────────────────
 
 function getGitRoot(): string | null {
@@ -24,19 +26,26 @@ function getGitRoot(): string | null {
   }
 }
 
-export function locateBinary(): string | null {
-  const root = getGitRoot();
-  const home = homedir();
+export function candidateBinaryPaths(root = getGitRoot(), home = homedir()): string[] {
+  const candidates: string[] = [];
 
-  // Workspace-local takes priority (for development)
   if (root) {
-    const local = join(root, '.claude', 'skills', 'gstack', 'browse', 'dist', 'browse');
-    if (existsSync(local)) return local;
+    for (const skillHome of SKILL_HOMES) {
+      candidates.push(join(root, skillHome, 'skills', 'gstack', 'browse', 'dist', 'browse'));
+    }
   }
 
-  // Global fallback
-  const global = join(home, '.claude', 'skills', 'gstack', 'browse', 'dist', 'browse');
-  if (existsSync(global)) return global;
+  for (const skillHome of SKILL_HOMES) {
+    candidates.push(join(home, skillHome, 'skills', 'gstack', 'browse', 'dist', 'browse'));
+  }
+
+  return candidates;
+}
+
+export function locateBinary(paths = candidateBinaryPaths()): string | null {
+  for (const candidate of paths) {
+    if (existsSync(candidate)) return candidate;
+  }
 
   return null;
 }
